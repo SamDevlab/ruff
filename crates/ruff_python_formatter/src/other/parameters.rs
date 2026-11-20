@@ -38,7 +38,7 @@ pub struct FormatParameters {
     parentheses: ParametersParentheses,
 }
 
-impl FormatRuleWithOptions<Parameters, PyFormatContext<'_>> for FormatParameters {
+impl FormatRuleWithOptions<Parameters<'_>, PyFormatContext<'_>> for FormatParameters {
     type Options = ParametersParentheses;
 
     fn with_options(mut self, options: Self::Options) -> Self {
@@ -47,8 +47,8 @@ impl FormatRuleWithOptions<Parameters, PyFormatContext<'_>> for FormatParameters
     }
 }
 
-impl FormatNodeRule<Parameters> for FormatParameters {
-    fn fmt_fields(&self, item: &Parameters, f: &mut PyFormatter) -> FormatResult<()> {
+impl FormatNodeRule<ruff_python_ast::kind::Parameters> for FormatParameters {
+    fn fmt_fields(&self, item: Parameters<'_>, f: &mut PyFormatter) -> FormatResult<()> {
         let comments = f.context().comments().clone();
         let dangling = comments.dangling(item);
 
@@ -89,6 +89,7 @@ impl FormatNodeRule<Parameters> for FormatParameters {
         let (parenthesis_dangling, parameters_dangling) =
             dangling.split_at(parenthesis_comments_end);
 
+        let items = item.items();
         let format_inner = format_with(|f: &mut PyFormatter| {
             let separator = format_with(|f: &mut PyFormatter| {
                 token(",").fmt(f)?;
@@ -102,14 +103,15 @@ impl FormatNodeRule<Parameters> for FormatParameters {
             let source = f.context().source();
             let mut joiner = f.join_with(separator);
 
-            let mut items = item.items.iter().peekable();
+            let mut items = items.iter().peekable();
             let mut need_star = true;
             let mut slash_comments_end = 0;
 
             while let Some(parameter) = items.next() {
-                if parameter.role == ParameterRole::Vararg {
+                let role = parameter.role();
+                if role == ParameterRole::Vararg {
                     need_star = false;
-                } else if parameter.role == ParameterRole::KeywordOnly && need_star {
+                } else if role == ParameterRole::KeywordOnly && need_star {
                     need_star = false;
                     // Given very strange comment placement, comments here may not actually have been
                     // marked as `StarLeading`/`StarTrailing`, but that's fine since we still produce
@@ -135,10 +137,10 @@ impl FormatNodeRule<Parameters> for FormatParameters {
 
                 joiner.entry(&parameter.format());
 
-                if parameter.role == ParameterRole::PositionalOnly
+                if role == ParameterRole::PositionalOnly
                     && items
                         .peek()
-                        .is_none_or(|next| next.role != ParameterRole::PositionalOnly)
+                        .is_none_or(|next| next.role() != ParameterRole::PositionalOnly)
                 {
                     if !parameters_dangling.is_empty() {
                         let following_start = items.peek().map_or(item.end(), Ranged::start);
@@ -200,13 +202,13 @@ impl FormatNodeRule<Parameters> for FormatParameters {
 
         if self.parentheses == ParametersParentheses::Never {
             write!(f, [group(&format_inner), dangling_comments(dangling)])
-        } else if item.items.is_empty() {
+        } else if items.is_empty() {
             let mut f = WithNodeLevel::new(NodeLevel::ParenthesizedExpression, f);
             // No parameters, format any dangling comments between `()`
             write!(f, [empty_parenthesized("(", dangling, ")")])
-        } else if let [parameter] = item.items.as_slice()
+        } else if let Some([parameter]) = items.as_array()
             && matches!(
-                parameter.role,
+                parameter.role(),
                 ParameterRole::PositionalOrKeyword | ParameterRole::Vararg | ParameterRole::Kwarg
             )
         {
@@ -523,15 +525,15 @@ pub(crate) enum ArgumentSeparatorCommentLocation {
     StarTrailing,
 }
 
-fn has_trailing_comma(parameters: &Parameters, source: &str) -> bool {
-    let Some(last) = parameters.items.last() else {
+fn has_trailing_comma(parameters: Parameters<'_>, source: &str) -> bool {
+    let Some(last) = parameters.items().last() else {
         return false;
     };
 
     let mut tokens = SimpleTokenizer::starts_at(last.end(), source).skip_trivia();
     // `def a(b, c, /): ... `
     // The slash lacks its own node
-    if last.role == ParameterRole::PositionalOnly {
+    if last.role() == ParameterRole::PositionalOnly {
         let comma = tokens.next();
         assert_matches!(
             comma,
