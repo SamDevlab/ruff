@@ -305,6 +305,14 @@ pub struct OverloadLiteral<'db> {
     /// Whether this overload or implementation has an explicit return annotation.
     #[returns(copy)]
     pub(crate) has_explicit_return_annotation: bool,
+
+    /// Whether this function was defined with `async def`.
+    #[returns(copy)]
+    pub(crate) is_async: bool,
+
+    /// Whether this function uses `yield` or `yield from` in its own scope.
+    #[returns(copy)]
+    pub(crate) is_generator: bool,
 }
 
 // The Salsa heap is tracked separately.
@@ -326,6 +334,8 @@ impl<'db> OverloadLiteral<'db> {
             Some(deprecated),
             self.dataclass_transformer_params(db),
             self.has_explicit_return_annotation(db),
+            self.is_async(db),
+            self.is_generator(db),
         )
     }
 
@@ -343,6 +353,8 @@ impl<'db> OverloadLiteral<'db> {
             self.deprecated(db),
             Some(params),
             self.has_explicit_return_annotation(db),
+            self.is_async(db),
+            self.is_generator(db),
         )
     }
 
@@ -366,6 +378,10 @@ impl<'db> OverloadLiteral<'db> {
 
     pub(crate) fn is_overload(self, db: &dyn Db) -> bool {
         self.has_known_decorator(db, FunctionDecorators::OVERLOAD)
+    }
+
+    fn is_coroutine_function(self, db: &dyn Db) -> bool {
+        self.is_async(db) && !self.is_generator(db)
     }
 
     /// Returns true if this overload is decorated with `@staticmethod`, or if it is implicitly a
@@ -576,20 +592,14 @@ impl<'db> OverloadLiteral<'db> {
     /// a cross-module dependency directly on the full AST which will lead to cache
     /// over-invalidation.
     pub(crate) fn signature(self, db: &'db dyn Db) -> Signature<'db> {
-        let scope = self.body_scope(db);
         let mut signature = if self.is_overload(db) {
             self.public_overload_signature(db).clone()
         } else {
             self.raw_signature(db, ReturnCallableTypeVarScope::Public)
         };
-        let index = semantic_index(db, scope.program_file(db));
-        let module = parsed_module(db, index.python_file).load(db);
-        let file_scope_id = scope.file_scope_id(db);
-        let function_node = function_node_ref(index, file_scope_id).node(&module);
-        let is_generator = file_scope_id.is_generator_function(index);
 
-        if function_node.is_async && !is_generator {
-            let env = ProgramEnvironment::from_program(index.program);
+        if self.is_coroutine_function(db) {
+            let env = ProgramEnvironment::from_scope(self.body_scope(db));
             signature.return_ty = KnownClass::CoroutineType.to_specialized_instance(
                 db,
                 &env,
@@ -922,6 +932,8 @@ impl<'db> FunctionLiteral<'db> {
                 decorated.deprecated(db),
                 decorated.dataclass_transformer_params(db),
                 definition.has_explicit_return_annotation(db),
+                definition.is_async(db),
+                definition.is_generator(db),
             ),
             ..self
         }
@@ -1156,7 +1168,7 @@ impl<'db> FunctionLiteral<'db> {
     ///
     /// For functions without an implementation (e.g., overloaded functions),
     /// returns [`FunctionBodyKind::Stub`].
-    fn body_kind(self, db: &'db dyn Db) -> FunctionBodyKind {
+    pub(super) fn body_kind(self, db: &'db dyn Db) -> FunctionBodyKind {
         #[salsa::tracked(returns(copy))]
         fn implementation_body_kind<'db>(
             db: &'db dyn Db,
