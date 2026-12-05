@@ -167,6 +167,9 @@ pub enum KnownClass {
     /// `pydantic_settings.main.SettingsConfigDict`
     PydanticSettingsConfigDict,
 
+    /// `_pytest._py.path.LocalPath`
+    PytestLocalPath,
+
     /// `_pytest.mark.structures._ParametrizeMarkDecorator`
     PytestParametrizeMarkDecorator,
 
@@ -457,6 +460,7 @@ impl KnownClass {
             | Self::PydanticSettingsConfigDict
             | Self::PydanticRootModel
             | Self::PydanticStrict
+            | Self::PytestLocalPath
             | Self::PytestParametrizeMarkDecorator
             | Self::SqlModelSqlModel => false,
         }
@@ -606,6 +610,7 @@ impl KnownClass {
             | Self::PydanticSettingsConfigDict
             | Self::PydanticRootModel
             | Self::PydanticStrict
+            | Self::PytestLocalPath
             | Self::PytestParametrizeMarkDecorator
             | Self::SqlModelSqlModel => Some(Truthiness::Ambiguous),
 
@@ -740,6 +745,7 @@ impl KnownClass {
             Self::PydanticBaseSettings => Properties::empty(),
             Self::PydanticRootModel => Properties::empty(),
             Self::PydanticStrict => Properties::empty(),
+            Self::PytestLocalPath => Properties::empty(),
             Self::PytestParametrizeMarkDecorator => Properties::empty(),
             Self::Range => Properties::empty(),
             Self::Sentinel => Properties::empty(),
@@ -944,6 +950,7 @@ impl KnownClass {
             Self::PydanticSettingsConfigDict => "SettingsConfigDict",
             Self::PydanticRootModel => "RootModel",
             Self::PydanticStrict => "Strict",
+            Self::PytestLocalPath => "LocalPath",
             Self::PytestParametrizeMarkDecorator => "_ParametrizeMarkDecorator",
             Self::SqlModelSqlModel => "SQLModel",
         }
@@ -1401,6 +1408,7 @@ impl KnownClass {
             Self::PydanticConfigDict => KnownModule::PydanticConfig,
             Self::PydanticRootModel => KnownModule::PydanticRootModel,
             Self::PydanticStrict => KnownModule::PydanticTypes,
+            Self::PytestLocalPath => KnownModule::PytestPyPath,
             Self::PytestParametrizeMarkDecorator => KnownModule::PytestMarkStructures,
             Self::SqlModelSqlModel => KnownModule::SqlModelMain,
         }
@@ -1538,6 +1546,7 @@ impl KnownClass {
             "SettingsConfigDict" => &[Self::PydanticSettingsConfigDict],
             "RootModel" => &[Self::PydanticRootModel],
             "Strict" => &[Self::PydanticStrict],
+            "LocalPath" => &[Self::PytestLocalPath],
             "_ParametrizeMarkDecorator" => &[Self::PytestParametrizeMarkDecorator],
             "SQLModel" => &[Self::SqlModelSqlModel],
             _ => return None,
@@ -1657,6 +1666,7 @@ impl KnownClass {
             | Self::PydanticSettingsConfigDict
             | Self::PydanticRootModel
             | Self::PydanticStrict
+            | Self::PytestLocalPath
             | Self::PytestParametrizeMarkDecorator
             | Self::SqlModelSqlModel => module == self.canonical_module(python_version),
 
