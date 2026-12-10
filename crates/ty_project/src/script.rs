@@ -6,11 +6,11 @@ use ruff_db::files::File;
 pub use ruff_db::source::script_tag;
 use ruff_ranged_value::{RangedValue, ValueSource, ValueSourceGuard};
 use ruff_text_size::{Ranged, TextRange};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use ty_combine::Combine;
 use ty_python_core::program::{FallibleStrategy, Program, ProgramSettings, UseDefaultStrategy};
 use ty_python_semantic::PythonVersionWithSource;
-use ty_python_semantic::dependency::DependencyMetadata;
+use ty_python_semantic::dependency::{DependencyMetadata, ScriptDependency};
 
 use crate::metadata::options::{AnalysisOptionsContext, Options, OptionsContext};
 use crate::metadata::pyproject::Tool;
@@ -244,6 +244,17 @@ pub(crate) fn inline_script_options(db: &dyn Db, file: File) -> Option<&Options>
     script.ty()
 }
 
+/// Returns the inline requirements with their ranges in the current script.
+pub(crate) fn script_dependencies(db: &dyn Db, file: File) -> &[ScriptDependency] {
+    if script_tag(db, file).is_some()
+        && let Some(Ok(metadata)) = script_metadata(db, file)
+    {
+        &metadata.dependencies
+    } else {
+        &[]
+    }
+}
+
 /// Parses a script's inline metadata. Edits that move an option must invalidate its diagnostic
 /// spans even when the option's value compares equal.
 #[salsa::tracked(returns(as_deref), no_eq, heap_size=ruff_memory_usage::heap_size)]
@@ -348,6 +359,8 @@ struct ScriptMetadata {
     // VersionSpecifiers does not expose its heap allocation.
     #[get_size(ignore)]
     requires_python: Option<RangedValue<VersionSpecifiers>>,
+    #[serde(default, deserialize_with = "deserialize_dependencies")]
+    dependencies: Box<[ScriptDependency]>,
     tool: Option<Tool>,
 }
 
@@ -373,6 +386,21 @@ impl ScriptMetadata {
             diagnostics.report_invalid(diagnostic);
         }
     }
+}
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Serde requires a Result for deserialize_with"
+)]
+fn deserialize_dependencies<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Box<[ScriptDependency]>, D::Error> {
+    // Leave validation to the project manager, even when this field isn't an array of strings.
+    let requirements = Vec::<RangedValue<String>>::deserialize(deserializer).unwrap_or_default();
+    Ok(requirements
+        .into_iter()
+        .filter_map(|req| ScriptDependency::from_requirement(&req, req.range()?))
+        .collect())
 }
 
 #[derive(Default)]
