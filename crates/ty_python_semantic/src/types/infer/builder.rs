@@ -66,7 +66,10 @@ use crate::types::class::{
     ClassLiteral, CodeGeneratorKind, FrozenDataclassDispatch, MethodDecorator,
     TypedDictGetOverloads,
 };
-use crate::types::constraints::{CandidateSolutions, ConstraintSetBuilder, Solutions};
+use crate::types::constraints::{
+    CandidateSolutions, ConstraintSetBuilder, ConstructionBudget, IteratorConstraintsExtension,
+    ReportDiagnostics, Solutions,
+};
 use crate::types::context::{InferContext, InferContextResult};
 use crate::types::dedicated::pydantic;
 use crate::types::diagnostic::{
@@ -128,7 +131,7 @@ use crate::types::signatures::{
 };
 use crate::types::special_form::TypeQualifier;
 use crate::types::subclass_of::SubclassOfInner;
-use crate::types::tuple::promotion::TupleSizePromotionConstraints;
+use crate::types::tuple::promotion::allows_tuple_size_promotion;
 use crate::types::tuple::{
     Tuple, TupleLength, TupleSpec, TupleSpecBuilder, TupleType, VariableSegment,
 };
@@ -8600,14 +8603,13 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             return None;
         };
 
-        let elt_tys = generic_context.variables(db);
         let constraints = ConstraintSetBuilder::new();
         let inferable = generic_context.inferable_typevars(db);
         let identity_instance =
             LazyCell::new(|| Type::instance(db, env, class.identity_specialization(db)));
         let mut builder = SpecializationBuilder::new(db, env, &constraints, generic_context);
 
-        // Remove any union elements of that are unrelated to the collection type.
+        // Remove any union elements that are unrelated to the collection type.
         //
         // For example, we only want the `list[int]` from `annotation: list[int] | None` if
         // `collection_ty` is `list`.
@@ -8618,238 +8620,15 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 .or_never()
         });
 
-        // Collect type constraints from the declared element types.
-        //
-        // We use a forward assignability check (`identity_instance ≤ tcx`) to infer what each
-        // typevar maps to in the type context. For example, if the type context is `list[int]` and
-        // `collection_instance` is `list[T]`, the check produces `T = int`.
-        let (elt_tcx_constraints, elt_tcx_variance) = {
-            let mut elt_tcx_constraints: FxHashMap<
-                BoundTypeVarIdentity<'db>,
-                UnionAccumulator<'db>,
-            > = FxHashMap::default();
-            let mut elt_tcx_variance: FxHashMap<BoundTypeVarIdentity<'_>, TypeVarVariance> =
-                FxHashMap::default();
-
-            if let Some(tcx) = tcx.expected_type().map(|tcx| tcx.resolve_type_alias(db))
-                && matches!(tcx, Type::NominalInstance(_))
-                && let Some(specialization) = tcx.known_specialization(db, env, collection_class)
-                && specialization.generic_context(self.db()) == generic_context
-                && generic_context.variables(self.db()).all(|typevar| {
-                    !typevar.is_paramspec(self.db())
-                        && typevar
-                            .typevar(self.db())
-                            .bound_or_constraints(db, env)
-                            .is_none()
-                })
-            {
-                // For an instance of the collection class itself, the identity specialization
-                // maps directly to the contextual specialization. Avoid constructing and solving
-                // a general assignability constraint set for this common case.
-                for (typevar, inferred_ty) in generic_context
-                    .variables(self.db())
-                    .zip(specialization.types(self.db()))
-                {
-                    let inferred_ty = inferred_ty
-                        .filter_union(db, env, |ty| {
-                            !ty.as_typevar()
-                                .is_some_and(|tv| tv.is_inferable(self.db(), inferable))
-                        })
-                        .filter_union(db, env, |ty| !ty.has_unspecialized_type_var(db, env));
-                    if inferred_ty.has_unspecialized_type_var(db, env) {
-                        continue;
-                    }
-
-                    let identity = typevar.identity(self.db());
-                    elt_tcx_constraints.insert(identity, UnionAccumulator::new(inferred_ty));
-                    elt_tcx_variance.insert(identity, typevar.variance(db));
-                }
-            } else if let Some(tcx) = tcx.expected_type()
-                && tcx.class_specialization(db, env).is_some()
-            {
-                let db = self.db();
-
-                let path_bounds =
-                    identity_instance.assignable_solutions_with_inferable(db, env, tcx, inferable);
-                let preliminary_solver = CandidateSolutions::preliminary_solver(db, env);
-                let solutions = path_bounds.solve_with(|variance, path_bound| {
-                    let identity = path_bound.bound_typevar.identity(db);
-                    elt_tcx_variance
-                        .entry(identity)
-                        .and_modify(|current| *current = current.join(variance))
-                        .or_insert(variance);
-                    preliminary_solver(path_bound)
-                });
-
-                match solutions {
-                    // If the type context is not compatible with the collection type (e.g., a
-                    // `list` literal where a `tuple` is expected), the assignability check
-                    // produces an unsatisfiable result. In that case, we simply proceed without
-                    // type context constraints rather than aborting the entire collection literal
-                    // inference.
-                    Solutions::Unsatisfiable(_) | Solutions::Unconstrained => {}
-                    Solutions::Constrained(solutions) => {
-                        for solution in solutions.as_slice() {
-                            for binding in &solution.solved_typevars {
-                                // The SequentMap's transitivity reasoning can inject
-                                // cross-typevar references into the solution bounds.
-                                // For example, `_KT ≤ str ∧ str ≤ _VT` derives `_KT ≤ _VT`,
-                                // which adds `_KT` to `_VT`'s lower bound. Remove inferable
-                                // typevars from the same generic context, since they represent
-                                // cross-typevar relationships that are resolved independently.
-                                let inferred_ty = builder
-                                    .remove_inferable_typevar_artifacts_from_solution(
-                                        binding.bound_typevar,
-                                        binding.solution,
-                                    );
-
-                                // Avoid inferring a preferred type based on partially specialized
-                                // type context from an outer generic call. If the type context is
-                                // a union, we try to keep any concrete elements.
-                                let inferred_ty = inferred_ty.filter_union(db, env, |ty| {
-                                    !ty.has_unspecialized_type_var(db, env)
-                                });
-                                if inferred_ty.has_unspecialized_type_var(db, env) {
-                                    continue;
-                                }
-
-                                let identity = binding.bound_typevar.identity(db);
-                                elt_tcx_constraints
-                                    .entry(identity)
-                                    .and_modify(|existing| {
-                                        existing.add(db, env, inferred_ty);
-                                    })
-                                    .or_insert_with(|| UnionAccumulator::new(inferred_ty));
-                            }
-                        }
-
-                        // Remove variance entries for typevars whose solutions were filtered out
-                        // (e.g., due to unspecialized typevars). Variance should only be tracked
-                        // for typevars with actual type context constraints.
-                        elt_tcx_variance
-                            .retain(|identity, _| elt_tcx_constraints.contains_key(identity));
-                    }
-                }
-            }
-
-            let elt_tcx_constraints: FxHashMap<BoundTypeVarIdentity<'db>, Type<'db>> =
-                elt_tcx_constraints
-                    .into_iter()
-                    .map(|(identity, accumulator)| (identity, accumulator.into_type(db, env)))
-                    .collect();
-
-            (elt_tcx_constraints, elt_tcx_variance)
-        };
-
-        // Dictionary unpacking always contributes constraints on the inferred key and value types,
-        // even when the unpacked mapping is assignable to the context. Keep it on the general path
-        // so gradual types such as `Any` are preserved.
-        let has_dict_unpack = collection_class == KnownClass::Dict
-            && elts
-                .iter()
-                .any(|elts| matches!(elts.as_slice(), [None, Some(_)]));
-
-        let mut pre_inferred_elt_tys = None;
-
-        // Avoid projecting and solving a constraint set when contextual inference has already
-        // provided the complete specialization and every literal element is compatible with it.
-        if !has_dict_unpack
-            && tcx.expected_type().is_some()
-            && let Some(specialization) = generic_context
-                .variables(self.db())
-                .map(|typevar| {
-                    let identity = typevar.identity(self.db());
-                    // Keep this parallel with the slow path below: a covariant context provides
-                    // only an upper bound, which does not determine the specialization for an empty
-                    // literal. A contravariant context provides a lower bound, for which inference
-                    // selects the narrowest valid solution.
-                    if elt_tcx_variance
-                        .get(&identity)
-                        .is_some_and(|variance| variance.is_covariant())
-                    {
-                        return None;
-                    }
-                    elt_tcx_constraints.get(&identity).copied()
-                })
-                .collect::<Option<Vec<_>>>()
-        {
-            // The slow path below adds the contextual specialization as an invariant mapping,
-            // then discards every element constraint that is already assignable to its context.
-            // Infer the elements once here and retain their types so that a failed fast-path check
-            // does not recursively re-infer nested collection literals on the slow path.
-            let mut inferred_elts = Vec::with_capacity(elts.len());
-            let mut compatible = true;
-
-            for elts in elts {
-                let mut inferred_elt_tys = [None; N];
-                for (i, elt, elt_tcx) in itertools::izip!(0.., elts, specialization.iter().copied())
-                {
-                    let Some(elt) = elt else { continue };
-                    let elt_tcx = if elt.is_starred_expr() && collection_class != KnownClass::Dict {
-                        Type::homogeneous_tuple(db, env, elt_tcx)
-                    } else {
-                        elt_tcx
-                    };
-                    let inferred_elt_ty =
-                        infer_elt_expression(self, (i, elt, tcx.with_expected_type(Some(elt_tcx))));
-                    inferred_elt_tys[i] = Some(inferred_elt_ty);
-
-                    if !inferred_elt_ty.is_assignable_to(db, env, elt_tcx) {
-                        compatible = false;
-                    }
-                }
-                inferred_elts.push(inferred_elt_tys);
-            }
-
-            if compatible {
-                let class_type = class.apply_specialization(db, |generic_context| {
-                    generic_context.specialize_recursive(db, specialization.into_iter().map(Some))
-                });
-                return Type::from(class_type).to_instance_approximation(db, env);
-            }
-
-            pre_inferred_elt_tys = Some(inferred_elts);
-        }
-
-        // Create a set of constraints to infer a precise type for `T`.
-        let mut tuple_size_promotion_constraints = TupleSizePromotionConstraints::default();
-        let mut has_element_context = false;
-
-        for elt_ty in elt_tys.clone() {
-            let elt_ty_identity = elt_ty.identity(self.db());
-            let elt_tcx = elt_tcx_constraints
-                // The annotated type acts as a constraint for `T`.
-                //
-                // Note that we infer the annotated type _before_ the elements, to more closely match
-                // the order of any unions as written in the type annotation.
-                .get(&elt_ty_identity)
-                .copied();
-
-            if elt_tcx.is_some_and(|elt_tcx| !elt_tcx.is_dynamic()) {
-                // Record type annotations that provide concrete shape information in order to
-                // disqualify this typevar from tuple size promotion.
-                tuple_size_promotion_constraints.record_declared_type(elt_ty_identity);
-            }
-
-            // Avoid unnecessarily widening the return type based on a covariant
-            // type parameter from the type context.
-            //
-            // Note that we also avoid unioning  the inferred type with `Unknown` in this
-            // case, which is only necessary for invariant collections.
-            if elt_tcx_variance
-                .get(&elt_ty_identity)
-                .is_some_and(|variance| variance.is_covariant())
-            {
-                continue;
-            }
-
-            // If there is no applicable context for this element type variable, we infer from the
-            // literal elements directly. This violates the gradual guarantee (we don't know that
-            // our inference is compatible with subsequent additions to the collection), but it
-            // matches the behavior of other type checkers and is usually the desired behavior.
-            if let Some(elt_tcx) = elt_tcx {
-                builder.add_type_mapping(elt_ty, elt_tcx, TypeVarVariance::Invariant);
-                has_element_context = true;
+        let mut element_hints = [None; N];
+        let context_bounds = tcx.expected_type().map(|expected| {
+            identity_instance
+                .assignable_solutions_for_argument_context(db, env, expected, inferable)
+        });
+        if let Some(bounds) = context_bounds {
+            let hints = bounds.solve_for_argument_context(db, env);
+            for (hint, typevar) in element_hints.iter_mut().zip(generic_context.variables(db)) {
+                *hint = hints.get(&typevar.identity(db)).copied();
             }
         }
 
@@ -8884,10 +8663,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                             Type::instance(db, env, divergent_instance),
                         )
                         .ok()?;
-                } else if let Some(constraints) =
+                } else if let Some(use_constraints) =
                     statement_use_types.collection_use_constraints(collection_def)
                 {
-                    for constraint in constraints {
+                    for constraint in use_constraints {
                         if constraint.has_unspecialized_type_var(db, env) {
                             continue;
                         }
@@ -8898,22 +8677,28 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             }
         }
 
-        // Keep the element bounds for a retry if the collection doesn't fit its target.
-        // In `xs or [None]`, the fresh list can hold both elements of `xs` and `None`
-        // even if the resulting list type isn't assignable to the type of `xs`.
-        let retry_target = tcx
-            .expected_type()
-            .filter(|_| has_element_context && tcx.kind() != TypeContextKind::CollectionPeer);
-        let mut element_bounds = [const { Vec::new() }; N];
+        let mut elements: [SmallVec<[Type<'db>; 2]>; N] = std::array::from_fn(|_| SmallVec::new());
+        let mut tuple_size_promotion =
+            element_hints.map(|hint| hint.is_none_or(|ty| ty.is_dynamic()));
+        let mut record_element = |index: usize, ty: Type<'db>, expression: Option<&ast::Expr>| {
+            let promoted = LazyCell::new(|| ty.promote(db, env));
+            tuple_size_promotion[index] = tuple_size_promotion[index]
+                && allows_tuple_size_promotion(db, env, expression, *promoted);
+            let ty = if tcx.expected_type().is_none() {
+                *promoted
+            } else {
+                ty
+            };
 
-        // Consecutive elements often contribute the same lower bound after literal promotion.
-        // Track keys and values separately for dictionaries.
-        let mut previous_evidence = [None; N];
+            // Ignore provisional evidence before combining it with known element types.
+            if elements[index].last() != Some(&ty) && !ty.has_unspecialized_type_var(db, env) {
+                elements[index].push(ty);
+            }
+        };
         let mut previous_literal = [None; N];
-        for (elts_index, elts) in elts.iter().enumerate() {
+        for elts in elts {
             // An unpacking expression for a dictionary.
             if let &[None, Some(value_expr)] = elts.as_slice() {
-                previous_evidence = [None; N];
                 previous_literal = [None; N];
                 let unpack_ty = infer_elt_expression(self, (1, value_expr, tcx));
 
@@ -8935,71 +8720,32 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     continue;
                 };
 
-                let mut elt_tys = elt_tys.clone();
-                if let Some((key_ty, value_ty)) = elt_tys.next_tuple() {
-                    tuple_size_promotion_constraints.record_unpromotable_type(
-                        db,
-                        env,
-                        key_ty.identity(self.db()),
-                        unpacked_key_ty.promote(db, env),
-                    );
-                    tuple_size_promotion_constraints.record_unpromotable_type(
-                        db,
-                        env,
-                        value_ty.identity(self.db()),
-                        unpacked_value_ty.promote(db, env),
-                    );
-
-                    if retry_target.is_some() {
-                        element_bounds[0].push(unpacked_key_ty);
-                        element_bounds[1].push(unpacked_value_ty);
-                    }
-
-                    builder.infer(Type::TypeVar(key_ty), unpacked_key_ty).ok()?;
-
-                    builder
-                        .infer(Type::TypeVar(value_ty), unpacked_value_ty)
-                        .ok()?;
-                }
+                record_element(0, unpacked_key_ty, None);
+                record_element(1, unpacked_value_ty, None);
 
                 continue;
             }
 
             // The inferred type of each element acts as an additional constraint on `T`.
-            for (i, elt, elt_ty) in itertools::izip!(0.., elts, elt_tys.clone()) {
+            for (i, elt) in elts.iter().enumerate() {
                 let Some(elt) = elt else { continue };
 
-                // Note that unlike when preferring the declared type, we use covariant type
-                // assignments from the type context to potentially _narrow_ the inferred type,
-                // by avoiding promotion.
-                let elt_ty_identity = elt_ty.identity(self.db());
-
-                // If the element is a starred expression, we want to apply the type context to each element
-                // in the unpacked expression (which we will store as a tuple when inferring it). We
-                // therefore wrap the type context in an `tuple[T, ...]` specialization.
-                let elt_tcx = elt_tcx_constraints
-                    .get(&elt_ty_identity)
-                    .copied()
-                    .map(|tcx| {
-                        if elt.is_starred_expr() && collection_class != KnownClass::Dict {
-                            Type::homogeneous_tuple(db, env, tcx)
-                        } else {
-                            tcx
-                        }
-                    });
-
-                let inferred_elt_ty = pre_inferred_elt_tys
-                    .as_ref()
-                    .and_then(|inferred_elts| inferred_elts[elts_index][i])
-                    .unwrap_or_else(|| {
-                        infer_elt_expression(self, (i, elt, tcx.with_expected_type(elt_tcx)))
-                    });
+                // Starred expressions are stored as tuples; provide a hint for their elements.
+                let elt_tcx = element_hints[i].map(|ty| {
+                    if elt.is_starred_expr() {
+                        Type::homogeneous_tuple(db, env, ty)
+                    } else {
+                        ty
+                    }
+                });
+                let inferred_elt_ty =
+                    infer_elt_expression(self, (i, elt, tcx.with_expected_type(elt_tcx)));
 
                 // Without an element context, consecutive promotable literals of the same
                 // builtin class contribute the same bound and tuple-size promotion constraint.
                 let literal_class = match inferred_elt_ty {
                     Type::LiteralValue(literal)
-                        if elt_tcx.is_none()
+                        if tcx.expected_type().is_none()
                             && literal.is_promotable()
                             && !elt.is_starred_expr() =>
                     {
@@ -9012,27 +8758,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 }
                 previous_literal[i] = literal_class;
 
-                // Simplify the inference based on a non-covariant declared type.
-                let covered_by_context = elt_tcx.is_some_and(|elt_tcx| {
-                    !elt_tcx_variance[&elt_ty_identity].is_covariant()
-                        && inferred_elt_ty.is_assignable_to(db, env, elt_tcx)
-                });
-
-                // A covariant context is an upper bound, so promotion must not widen an otherwise
-                // compatible element beyond that bound. In particular, promoting an exact float
-                // introduces `int`, which is not assignable to an exact-float context.
-                let promoted_elt_ty = inferred_elt_ty.promote(db, env);
-                let inferred_elt_ty = if let Some(elt_tcx) = elt_tcx
-                    && elt_tcx_variance[&elt_ty_identity].is_covariant()
-                    && promoted_elt_ty != inferred_elt_ty
-                    && !promoted_elt_ty.is_assignable_to(db, env, elt_tcx)
-                    && inferred_elt_ty.is_assignable_to(db, env, elt_tcx)
-                {
-                    inferred_elt_ty
-                } else {
-                    promoted_elt_ty
-                };
-
                 let inferred_type_for_typevar = if elt.is_starred_expr() {
                     inferred_elt_ty
                         .iterate(db, env)
@@ -9041,75 +8766,124 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     inferred_elt_ty
                 };
 
-                if retry_target.is_some() {
-                    element_bounds[i].push(inferred_type_for_typevar);
-                }
+                record_element(i, inferred_type_for_typevar, Some(elt));
+            }
+        }
 
-                // Only exact tuples depend on the expression for tuple-size promotion.
-                // For example, a variable can block promotion even immediately after a
-                // tuple literal with the same promoted type.
-                let repeated = previous_evidence[i] == Some(inferred_type_for_typevar);
-                if repeated
-                    && !matches!(inferred_type_for_typevar, Type::NominalInstance(ty) if ty.is_exact_tuple())
-                {
-                    continue;
-                }
-
-                tuple_size_promotion_constraints.record_inferred_expression_type(
+        // Each element contributes a lower bound, regardless of the variance of the
+        // expected collection. Combine the elements first to avoid a constraint per item.
+        let budget = ConstructionBudget::default();
+        let build = constraints.with_budget(&budget);
+        let inferred = generic_context
+            .variables(db)
+            .zip(&elements)
+            .filter(|(_, elements)| !elements.is_empty())
+            .when_all(db, build, |(typevar, elements)| {
+                // Promote before unioning so distinct literal tuples can collapse and an
+                // annotated literal doesn't mask a promotable occurrence of the same value.
+                let ty = if let Some(paths) = context_bounds {
+                    // Until we select a path, promotion must respect every path's upper bounds.
+                    let uppers = paths.upper_bounds_for(db, typevar);
+                    let promoted = elements.iter().map(|elt| {
+                        elt.promote_collection_element_type(
+                            db,
+                            env,
+                            Some(uppers.clone()),
+                            false,
+                            false,
+                        )
+                    });
+                    UnionType::from_elements(db, env, promoted)
+                } else {
+                    UnionType::from_elements(db, env, elements.iter().copied())
+                };
+                ty.when_constraint_set_assignable_to(
                     db,
                     env,
-                    elt_ty_identity,
-                    elt,
-                    inferred_type_for_typevar,
-                );
-
-                if !covered_by_context && !repeated {
-                    builder
-                        .infer(Type::TypeVar(elt_ty), inferred_type_for_typevar)
-                        .ok()?;
-                    previous_evidence[i] = Some(inferred_type_for_typevar);
-                }
-            }
-        }
-
-        let solve = |builder: &mut SpecializationBuilder<'db, '_>| {
-            let class_type = class.apply_specialization(db, |_| {
-                builder.build_merged_with(|current_typevar, bounds| {
-                    let lower = bounds?.inference_lower()?;
-
-                    let lower = lower.promote_collection_element_type(
-                        db,
-                        env,
-                        tuple_size_promotion_constraints.allow(current_typevar.identity(self.db())),
-                        tcx.expected_type().is_none(),
-                    );
-
-                    Some(lower)
-                })
+                    Type::TypeVar(typevar),
+                    build,
+                    inferable,
+                )
             });
 
-            Type::from(class_type).to_instance_approximation(db, env)
-        };
-
-        let collection_ty = solve(&mut builder)?;
-
-        // If the result collection type is incompatible with the type context, re-solve without
-        // type context for more precise diagnostics.
-        if let Some(expected) = retry_target
-            && !collection_ty.is_assignable_to(db, env, expected)
-        {
+        // Solve the element and context constraints together. If there is no compatible
+        // specialization, recover from the element types without re-inferring the expressions.
+        if let Some(expected) = tcx.expected_type() {
             let mut builder = SpecializationBuilder::new(db, env, &constraints, generic_context);
-            for (typevar, mut bounds) in elt_tys.zip(element_bounds) {
-                bounds.dedup();
-                for bound in bounds {
-                    builder.infer(Type::TypeVar(typevar), bound).ok()?;
+            builder.record_return_context(*identity_instance, expected, tcx.kind());
+            builder.record_constraint_set(inferred);
+
+            let inference =
+                builder.build_inference_with(ReportDiagnostics::No, |typevar, bounds| {
+                    let bounds = bounds?;
+                    let i = generic_context.variable_index(db, typevar.identity(db))?;
+                    let &allow_tuple_size_promotion = tuple_size_promotion.get(i)?;
+                    let solution = CandidateSolutions::solve_with_preference(
+                        db,
+                        env,
+                        &constraints,
+                        bounds,
+                        tcx.should_prefer_expected_type(),
+                    );
+
+                    if !allow_tuple_size_promotion {
+                        return Some(solution);
+                    }
+
+                    Some(solution.map(|ty| {
+                        let promoted = ty.promote_tuple_size_in_union(db, env);
+                        if promoted != ty
+                            && !bounds.accepts_candidate(db, env, &constraints, promoted)
+                        {
+                            ty
+                        } else {
+                            promoted
+                        }
+                    }))
+                });
+
+            if let Ok(inference) = inference {
+                let specialization = inference.merged_specialization(db);
+                let ty = identity_instance.apply_specialization(db, specialization);
+                if ty.is_assignable_to(db, env, expected)
+                    && elements
+                        .iter()
+                        .zip(specialization.types(db))
+                        .all(|(elements, &target)| {
+                            elements
+                                .iter()
+                                .all(|elt| elt.is_assignable_to(db, env, target))
+                        })
+                {
+                    return Some(ty);
                 }
             }
-
-            return solve(&mut builder);
         }
 
-        Some(collection_ty)
+        // A peer supplies element types the fresh collection can also hold, not a
+        // requirement that the collection be assignable to the peer.
+        if tcx.kind() == TypeContextKind::CollectionPeer {
+            for (typevar, hint) in generic_context.variables(db).zip(element_hints) {
+                if let Some(hint) = hint {
+                    builder.infer(Type::TypeVar(typevar), hint).ok()?;
+                }
+            }
+        }
+        builder.add_constraint_set(inferred).ok()?;
+
+        // Later writes contribute element types but do not narrow the initial elements.
+        let specialization = builder.build_merged_with(|typevar, bounds| {
+            let i = generic_context.variable_index(db, typevar.identity(db))?;
+            Some(bounds?.inference_lower()?.promote_collection_element_type(
+                db,
+                env,
+                None::<std::iter::Empty<_>>,
+                tuple_size_promotion.get(i) == Some(&true),
+                tcx.expected_type().is_none(),
+            ))
+        });
+        let specialized = class.apply_specialization(db, |_| specialization);
+        Some(Type::instance(db, env, specialized))
     }
 
     /// Infer the type of the `iter` expression of the first comprehension.
