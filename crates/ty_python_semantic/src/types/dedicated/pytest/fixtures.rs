@@ -83,11 +83,19 @@ use crate::types::{
 };
 use crate::{Db, FxIndexMap, FxIndexSet};
 
-/// Returns the type pytest injects into `parameter`, or `None` if no fixture matches.
+/// Returns the type pytest injects into `parameter`, or `None` if either fixture inference is
+/// disabled or no fixture matches.
 pub(crate) fn fixture_parameter_type<'db>(
     db: &'db dyn Db,
     parameter: Definition<'db>,
 ) -> Option<Type<'db>> {
+    if !db
+        .analysis_settings(parameter.file(db))
+        .pytest_fixture_inference
+    {
+        return None;
+    }
+
     let bindings = fixture_bindings_for_parameter(db, parameter);
     if bindings.is_empty() {
         return None;
