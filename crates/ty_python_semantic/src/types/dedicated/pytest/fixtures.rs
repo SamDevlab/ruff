@@ -1395,10 +1395,27 @@ pub(super) fn fixture_declaration<'db>(
         return None;
     }
 
+    let inference = function_known_decorators(db, definition);
+    let is_fixture_decorator = |ty: Type<'db>| {
+        matches!(
+            ty.as_function_literal()
+                .and_then(|function| function.known(db)),
+            Some(KnownFunction::PytestFixture | KnownFunction::PytestYieldFixture)
+        )
+    };
+
+    // Cached decorator types can rule out a fixture without reloading the AST. A match
+    // could be a subexpression, so we still check the decorator order and arguments below.
+    if !inference
+        .expression_types()
+        .any(|(_, ty)| is_fixture_decorator(ty))
+    {
+        return None;
+    }
+
     let module = parsed_module(db, definition.python_file(db)).load(db);
     let function = function_ref.node(&module);
     let first_decorator = &function.decorator_list.first()?.expression;
-    let inference = function_known_decorators(db, definition);
     let expression = if definition.scope(db).node(db).scope_kind() == ScopeKind::Class
         && matches!(
             inference.expression_type(first_decorator),
@@ -1425,13 +1442,8 @@ pub(super) fn fixture_declaration<'db>(
         ast::Expr::Call(call) => (call.func.as_ref(), Some(&call.arguments)),
         expression => (expression, None),
     };
-    let Type::FunctionLiteral(decorator) = inference.expression_type(callee)? else {
-        return None;
-    };
-    if !matches!(
-        decorator.known(db),
-        Some(KnownFunction::PytestFixture | KnownFunction::PytestYieldFixture)
-    ) {
+
+    if !is_fixture_decorator(inference.expression_type(callee)?) {
         return None;
     }
 
