@@ -8783,7 +8783,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 // annotated literal doesn't mask a promotable occurrence of the same value.
                 let ty = if let Some(paths) = context_bounds {
                     // Until we select a path, promotion must respect every path's upper bounds.
-                    let uppers = paths.upper_bounds_for(db, typevar);
+                    let uppers = paths
+                        .bounds_for(db, typevar)
+                        .flat_map(|bounds| bounds.upper_bounds());
                     let promoted = elements.iter().map(|elt| {
                         elt.promote_collection_element_type(
                             db,
@@ -8860,12 +8862,16 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             }
         }
 
-        // A peer supplies element types the fresh collection can also hold, not a
-        // requirement that the collection be assignable to the peer.
-        if tcx.kind() == TypeContextKind::CollectionPeer {
-            for (typevar, hint) in generic_context.variables(db).zip(element_hints) {
-                if let Some(hint) = hint {
-                    builder.infer(Type::TypeVar(typevar), hint).ok()?;
+        // Preserve the element types a peer requires the fresh collection to accept.
+        // A covariant peer supplies only an upper bound, not another element type.
+        if tcx.kind() == TypeContextKind::CollectionPeer
+            && let Some(paths) = context_bounds
+        {
+            for typevar in generic_context.variables(db) {
+                for bounds in paths.bounds_for(db, typevar) {
+                    if let Some(lower) = bounds.inference_lower() {
+                        builder.infer(Type::TypeVar(typevar), lower).ok()?;
+                    }
                 }
             }
         }
