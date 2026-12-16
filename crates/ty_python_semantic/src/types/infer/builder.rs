@@ -67,8 +67,8 @@ use crate::types::class::{
     TypedDictGetOverloads,
 };
 use crate::types::constraints::{
-    CandidateSolutions, ConstraintSetBuilder, ConstructionBudget, IteratorConstraintsExtension,
-    ReportDiagnostics, Solutions,
+    CandidateSolutions, CandidateTypeVarSolution, ConstraintSetBuilder, ConstructionBudget,
+    IteratorConstraintsExtension, ReportDiagnostics, Solutions,
 };
 use crate::types::context::{InferContext, InferContextResult};
 use crate::types::dedicated::pydantic;
@@ -8785,7 +8785,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     // Until we select a path, promotion must respect every path's upper bounds.
                     let uppers = paths
                         .bounds_for(db, typevar)
-                        .flat_map(|bounds| bounds.upper_bounds());
+                        .flat_map(CandidateTypeVarSolution::upper_bounds);
                     let promoted = elements.iter().map(|elt| {
                         elt.promote_collection_element_type(
                             db,
