@@ -12,7 +12,7 @@ use ruff_python_trivia::{CommentLinePosition, CommentRanges, TriviaRanges};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::comments::node_key::NodeRefEqualityKey;
-use crate::comments::placement::place_comment;
+use crate::comments::placement::{ParameterSeparatorCache, place_comment};
 use crate::comments::{CommentsMap, SourceComment};
 
 /// Collect the preceding, following and enclosing node for each comment without applying
@@ -533,6 +533,7 @@ impl<'a> PushComment<'a> for CommentsVecBuilder<'a> {
 /// [`CommentsMap`].
 pub(super) struct CommentsMapBuilder<'a> {
     comments: CommentsMap<'a>,
+    parameter_separators: ParameterSeparatorCache,
     /// We need those for backwards lexing
     trivia: &'a TriviaRanges,
     source: &'a str,
@@ -540,7 +541,12 @@ pub(super) struct CommentsMapBuilder<'a> {
 
 impl<'a> PushComment<'a> for CommentsMapBuilder<'a> {
     fn push_comment(&mut self, placement: DecoratedComment<'a>) {
-        let placement = place_comment(placement, self.trivia, self.source);
+        let placement = place_comment(
+            placement,
+            self.trivia,
+            self.source,
+            &mut self.parameter_separators,
+        );
         match placement {
             CommentPlacement::Leading { node, comment } => {
                 self.push_leading_comment(node, comment);
@@ -605,6 +611,7 @@ impl<'a> CommentsMapBuilder<'a> {
     pub(crate) fn new(source: &'a str, trivia: &'a TriviaRanges) -> Self {
         Self {
             comments: CommentsMap::default(),
+            parameter_separators: ParameterSeparatorCache::default(),
             trivia,
             source,
         }

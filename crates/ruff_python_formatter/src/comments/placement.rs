@@ -15,7 +15,7 @@ use std::debug_assert_matches;
 use crate::comments::visitor::{CommentPlacement, DecoratedComment};
 use crate::expression::expr_slice::{ExprSliceCommentSection, assign_comment_in_slice};
 use crate::other::parameters::{
-    assign_argument_separator_comment_placement, find_parameter_separators,
+    ParameterSeparator, assign_argument_separator_comment_placement, find_parameter_separators,
 };
 use crate::pattern::pattern_match_sequence::SequenceType;
 
@@ -24,7 +24,14 @@ pub(super) fn place_comment<'a>(
     comment: DecoratedComment<'a>,
     trivia: &TriviaRanges,
     source: &str,
+    parameter_separators: &mut ParameterSeparatorCache,
 ) -> CommentPlacement<'a> {
+    // Parameter ranges include parentheses around annotations and defaults. We can
+    // skip searching for parentheses on both sides of every comment in the gap.
+    if let AnyNodeRef::Parameters(parameters) = comment.enclosing_node() {
+        return handle_parameters_comment(comment, parameters, source, parameter_separators);
+    }
+
     handle_parenthesized_comment(comment, source)
         .or_else(|comment| handle_end_of_line_comment_around_body(comment, source))
         .or_else(|comment| handle_own_line_comment_around_body(comment, source))
@@ -195,15 +202,6 @@ fn handle_enclosed_comment<'a>(
     source: &str,
 ) -> CommentPlacement<'a> {
     match comment.enclosing_node() {
-        AnyNodeRef::Parameters(parameters) => {
-            handle_parameters_separator_comment(comment, parameters, source).or_else(|comment| {
-                if are_parameters_parenthesized(parameters, source) {
-                    handle_bracketed_end_of_line_comment(comment, source)
-                } else {
-                    CommentPlacement::Default(comment)
-                }
-            })
-        }
         AnyNodeRef::Parameter(parameter) => handle_parameter_comment(comment, parameter, source),
         AnyNodeRef::Arguments(_) | AnyNodeRef::TypeParams(_) | AnyNodeRef::PatternArguments(_) => {
             handle_bracketed_end_of_line_comment(comment, source)
@@ -797,24 +795,49 @@ fn handle_own_line_comment_after_branch<'a>(
     }
 }
 
-/// Attaches comments for the positional-only parameters separator `/` or the keywords-only
-/// parameters separator `*` as dangling comments to the enclosing [`Parameters`] node.
+/// The separators in the most recently visited gap between parameters.
+#[derive(Default)]
+pub(super) struct ParameterSeparatorCache {
+    gap: TextRange,
+    slash: Option<ParameterSeparator>,
+    star: Option<ParameterSeparator>,
+}
+
+/// Attaches comments on the opening parenthesis, the positional-only separator `/`,
+/// or the keyword-only separator `*` as dangling comments to the enclosing [`Parameters`].
 ///
 /// See [`assign_argument_separator_comment_placement`]
-fn handle_parameters_separator_comment<'a>(
+fn handle_parameters_comment<'a>(
     comment: DecoratedComment<'a>,
     parameters: &Parameters,
     source: &str,
+    separators: &mut ParameterSeparatorCache,
 ) -> CommentPlacement<'a> {
-    let (slash, star) = find_parameter_separators(source, parameters);
+    let preceding_end = comment
+        .preceding_node()
+        .map_or(parameters.start(), |node| node.end());
+    let following_start = comment
+        .following_node()
+        .map_or(parameters.end(), |node| node.start());
+    // Comments arrive in source order, so we only need the last gap to avoid
+    // tokenizing a whole block of comments once for every comment in the block.
+    let gap = TextRange::new(preceding_end, following_start);
+    if separators.gap != gap {
+        (separators.slash, separators.star) = find_parameter_separators(source, gap);
+        separators.gap = gap;
+    }
     let placement = assign_argument_separator_comment_placement(
-        slash.as_ref(),
-        star.as_ref(),
+        separators.slash.as_ref(),
+        separators.star.as_ref(),
         comment.range(),
         comment.line_position(),
     );
     if placement.is_some() {
         return CommentPlacement::dangling(comment.enclosing_node(), comment);
+    }
+
+    if comment.preceding_node().is_none() && are_parameters_parenthesized(parameters, source) {
+        return handle_bracketed_end_of_line_comment(comment, source);
     }
 
     CommentPlacement::Default(comment)
