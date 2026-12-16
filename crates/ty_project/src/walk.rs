@@ -186,14 +186,6 @@ impl ProjectFilesWalker {
         let diagnostics = std::sync::Mutex::new(Vec::new());
         let cancellation = OnceLock::new();
 
-        // An explicit single-file check may finish before it needs any shared stubs.
-        if self.incremental_paths.is_none()
-            && rayon::current_num_threads() > 1
-            && !matches!(root_paths, [path] if db.system().is_file(path))
-        {
-            crate::prefetch::prefetch_shared_stubs(db);
-        }
-
         walker.run(|| {
             let db = Db::dyn_clone(db);
             let filter = &filter;

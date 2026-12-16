@@ -673,7 +673,10 @@ impl MainLoop {
             let indexed = {
                 // Indicatif skips terminal cleanup while unwinding.
                 let _progress = ProgressBar::for_indexing(progress);
-                salsa::Cancelled::catch(|| db.project().files(&db))
+                salsa::Cancelled::catch(|| {
+                    ty_project::prefetch_shared_stubs(&db);
+                    db.project().files(&db)
+                })
             };
 
             if indexed.is_err() {

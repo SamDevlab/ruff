@@ -12,9 +12,18 @@ use ty_python_semantic::types::infer_complete_scope_types;
 use crate::parallel::{self, ParallelIteratorExt};
 use crate::{Db, catch, should_check_semantics};
 
-/// Build shared semantic indexes during discovery so the first workers checking
-/// project files can use them without waiting for each stub in turn.
-pub(super) fn prefetch_shared_stubs(db: &dyn Db) {
+/// Starts indexing common stubs in the background so the first files checked
+/// can use them without waiting for each stub in turn.
+pub fn prefetch_shared_stubs(db: &dyn Db) {
+    // An explicit single-file check may finish before it needs any shared stubs.
+    let paths = db.project().included_paths_or_root(db);
+    if rayon::current_num_threads() == 1
+        || paths.is_empty()
+        || matches!(paths, [path] if db.system().is_file(path))
+    {
+        return;
+    }
+
     // These stubs define built-in types and the types used in signatures
     // and platform guards throughout typeshed.
     for module in [
