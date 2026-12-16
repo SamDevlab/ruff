@@ -858,6 +858,22 @@ fn handle_parameter_comment<'a>(
     parameter: &'a Parameter,
     source: &str,
 ) -> CommentPlacement<'a> {
+    // Keep comments around `=` on the parameter. Comments inside parentheses
+    // belong to the annotation or default expression instead.
+    if let Some(default) = parameter.default()
+        && comment.end() <= default.start()
+    {
+        let start = parameter
+            .annotation()
+            .map_or(parameter.name.end(), Ranged::end);
+        if start <= comment.start()
+            && !SimpleTokenizer::new(source, TextRange::new(start, comment.start()))
+                .any(|token| token.kind == SimpleTokenKind::LParen)
+        {
+            return CommentPlacement::dangling(parameter, comment);
+        }
+    }
+
     if parameter.annotation().is_some() {
         let colon = first_non_trivia_token(parameter.name.end(), source).expect(
             "A annotated parameter should have a colon following its name when it is valid syntax.",

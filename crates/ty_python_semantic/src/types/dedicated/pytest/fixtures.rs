@@ -61,7 +61,7 @@ use ty_module_resolver::{
     resolve_real_module, resolve_real_module_confident, stub_file_to_real_module,
 };
 use ty_python_core::ast_node_ref::AstNodeRef;
-use ty_python_core::definition::{Definition, DefinitionKind, ParameterDefinitionNodeKind};
+use ty_python_core::definition::{Definition, DefinitionKind};
 use ty_python_core::scope::{FileScopeId, ScopeId, ScopeKind};
 use ty_python_core::{
     Program, ProgramFile, global_scope, place_table, semantic_index, use_def_map,
@@ -972,8 +972,7 @@ fn fixture_request_for_parameter<'db>(
     db: &'db dyn Db,
     definition: Definition<'db>,
 ) -> Option<FixtureRequest<'db>> {
-    let DefinitionKind::Parameter(ParameterDefinitionNodeKind::Parameter(_)) = definition.kind(db)
-    else {
+    let DefinitionKind::Parameter(parameter) = definition.kind(db) else {
         return None;
     };
 
@@ -983,6 +982,9 @@ fn fixture_request_for_parameter<'db>(
     let function_ref = index.scope(function_scope).node().as_function()?;
     let class_scope = FixtureRequestContext::parent_scope(index, function_scope)?.class_scope();
     let module = parsed_module(db, file.python_file(db)).load(db);
+    if parameter.node(&module).is_variadic() {
+        return None;
+    }
     let context = FixtureRequestContext::new(db, function_ref, class_scope, &module, index)?;
 
     context.fixture_request_for_parameter(db, definition)
