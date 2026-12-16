@@ -274,7 +274,7 @@ pub(super) fn parameter_at_index<'a>(
 
     // Even during recovery, a leading positional parameter or *args binds first.
     // A leading **kwargs or keyword-only parameter can move past a later parameter.
-    if index == 0 && (parameter.is_positional() || parameter.role == ast::ParameterRole::Vararg) {
+    if index == 0 && (parameter.is_positional() || parameter.is_vararg()) {
         return Some(parameter);
     }
     parameters.iter_in_binding_order().nth(index)
@@ -677,7 +677,7 @@ impl<'db> OverloadLiteral<'db> {
             };
 
             // An explicit `/` makes the first positional parameter positional-only.
-            if first_param.role == ast::ParameterRole::PositionalOnly
+            if first_param.is_positional_only()
                 || first_param.uses_pep_484_positional_only_convention()
             {
                 return false;
@@ -694,7 +694,7 @@ impl<'db> OverloadLiteral<'db> {
             // `self` and `cls` are always positional-only if the next parameter uses the
             // PEP-484 convention.
             if let Some(next) = positional.next()
-                && next.role == ast::ParameterRole::PositionalOrKeyword
+                && next.is_positional_or_keyword()
                 && next.uses_pep_484_positional_only_convention()
             {
                 return true;

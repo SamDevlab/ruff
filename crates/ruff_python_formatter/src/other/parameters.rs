@@ -1,7 +1,7 @@
 use std::assert_matches;
 
 use ruff_formatter::{FormatRuleWithOptions, write};
-use ruff_python_ast::{ParameterRole, Parameters};
+use ruff_python_ast::Parameters;
 use ruff_python_trivia::{CommentLinePosition, SimpleToken, SimpleTokenKind, SimpleTokenizer};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
@@ -102,69 +102,79 @@ impl FormatNodeRule<Parameters> for FormatParameters {
             let source = f.context().source();
             let mut joiner = f.join_with(separator);
 
-            let mut items = item.items.iter().peekable();
-            let mut need_star = true;
-            let mut slash_comments_end = 0;
-
-            while let Some(parameter) = items.next() {
-                if parameter.role == ParameterRole::Vararg {
-                    need_star = false;
-                } else if parameter.role == ParameterRole::KeywordOnly && need_star {
-                    need_star = false;
-                    // Given very strange comment placement, comments here may not actually have been
-                    // marked as `StarLeading`/`StarTrailing`, but that's fine since we still produce
-                    // a stable formatting in this case
-                    // ```python
-                    // def f42(
-                    //     a,
-                    //     / # 1
-                    //     # 2
-                    //     , # 3
-                    //     # 4
-                    //     * # 5
-                    //     , # 6
-                    //     c,
-                    // ):
-                    //     pass
-                    // ```
-                    joiner.entry(&CommentsAroundText {
-                        text: "*",
-                        comments: &parameters_dangling[slash_comments_end..],
-                    });
-                }
-
+            let mut items = item.iter().peekable();
+            let mut last_positional_only = None;
+            while let Some(parameter) = items.next_if(|p| p.is_positional_only()) {
                 joiner.entry(&parameter.format());
-
-                if parameter.role == ParameterRole::PositionalOnly
-                    && items
-                        .peek()
-                        .is_none_or(|next| next.role != ParameterRole::PositionalOnly)
-                {
-                    if !parameters_dangling.is_empty() {
-                        let following_start = items.peek().map_or(item.end(), Ranged::start);
-                        // A bare star can share this gap, as in `def f(a, /, *, b)`.
-                        let (slash, _) = find_parameter_separators(
-                            source,
-                            TextRange::new(parameter.end(), following_start),
-                        );
-                        slash_comments_end = parameters_dangling.partition_point(|comment| {
-                            assign_argument_separator_comment_placement(
-                                slash.as_ref(),
-                                None,
-                                comment.range(),
-                                comment.line_position(),
-                            )
-                            .is_some()
-                        });
-                    }
-                    joiner.entry(&CommentsAroundText {
-                        text: "/",
-                        comments: &parameters_dangling[..slash_comments_end],
-                    });
-                }
+                last_positional_only = Some(parameter);
             }
 
-            joiner.finish()?;
+            // Split off the comments on the slash. A bare star can share the same gap.
+            // ```python
+            // def f(
+            //     x,
+            //     /,  # comment
+            //     # leading star comment
+            //     *,
+            //     y,
+            //     z,
+            // ): ...
+            // ```
+            let slash_comments_end = if let Some(last) = last_positional_only {
+                let slash = if parameters_dangling.is_empty() {
+                    None
+                } else {
+                    let end = items.peek().map_or(item.end(), Ranged::start);
+                    find_parameter_separators(source, TextRange::new(last.end(), end)).0
+                };
+                let slash_comments_end = parameters_dangling.partition_point(|comment| {
+                    assign_argument_separator_comment_placement(
+                        slash.as_ref(),
+                        None,
+                        comment.range(),
+                        comment.line_position(),
+                    )
+                    .is_some()
+                });
+                joiner.entry(&CommentsAroundText {
+                    text: "/",
+                    comments: &parameters_dangling[..slash_comments_end],
+                });
+                slash_comments_end
+            } else {
+                0
+            };
+
+            while let Some(parameter) = items.next_if(|p| p.is_positional_or_keyword()) {
+                joiner.entry(&parameter.format());
+            }
+
+            // Keyword-only parameters need a preceding `*args` or a bare `*`.
+            // If `*args` comes next, it prints its own star.
+            if items.peek().is_some_and(|p| p.is_keyword_only()) {
+                // Given very strange comment placement, comments here may not actually have been
+                // marked as `StarLeading`/`StarTrailing`, but that's fine since we still produce
+                // a stable formatting in this case
+                // ```python
+                // def f42(
+                //     a,
+                //     / # 1
+                //     # 2
+                //     , # 3
+                //     # 4
+                //     * # 5
+                //     , # 6
+                //     c,
+                // ):
+                //     pass
+                // ```
+                joiner.entry(&CommentsAroundText {
+                    text: "*",
+                    comments: &parameters_dangling[slash_comments_end..],
+                });
+            }
+
+            joiner.entries(items.formatted()).finish()?;
 
             // Functions use the regular magic trailing comma logic, lambdas may or may not have
             // a trailing comma but it's just preserved without any magic.
@@ -205,10 +215,7 @@ impl FormatNodeRule<Parameters> for FormatParameters {
             // No parameters, format any dangling comments between `()`
             write!(f, [empty_parenthesized("(", dangling, ")")])
         } else if let [parameter] = item.items.as_slice()
-            && matches!(
-                parameter.role,
-                ParameterRole::PositionalOrKeyword | ParameterRole::Vararg | ParameterRole::Kwarg
-            )
+            && (parameter.is_positional_or_keyword() || parameter.is_variadic())
         {
             // If we have a single argument, avoid the inner group, to ensure that we insert a
             // trailing comma if the outer group breaks.
@@ -299,8 +306,10 @@ pub(crate) struct ParameterSeparator {
     following_start: TextSize,
 }
 
-/// Finds a bare slash or star in the gap between parameter nodes. An unpacked
-/// parameter includes its own stars, so `*args` and `**kwargs` are outside this gap.
+/// Finds slash and star in `f(a, /, b, *, c)` or `lambda a, /, b, *, c: 1`.
+///
+/// Only search the gap between parameters. The stars in `*args` and `**kwargs`
+/// are part of the parameter itself.
 pub(crate) fn find_parameter_separators(
     contents: &str,
     gap: TextRange,
@@ -524,14 +533,15 @@ pub(crate) enum ArgumentSeparatorCommentLocation {
 }
 
 fn has_trailing_comma(parameters: &Parameters, source: &str) -> bool {
-    let Some(last) = parameters.items.last() else {
+    // No nodes, no trailing comma
+    let Some(last_node) = parameters.items.last() else {
         return false;
     };
 
-    let mut tokens = SimpleTokenizer::starts_at(last.end(), source).skip_trivia();
+    let mut tokens = SimpleTokenizer::starts_at(last_node.end(), source).skip_trivia();
     // `def a(b, c, /): ... `
     // The slash lacks its own node
-    if last.role == ParameterRole::PositionalOnly {
+    if last_node.is_positional_only() {
         let comma = tokens.next();
         assert_matches!(
             comma,

@@ -874,7 +874,7 @@ fn handle_parameter_comment<'a>(
         }
     }
 
-    if parameter.annotation().is_some() {
+    if parameter.has_annotation() {
         let colon = first_non_trivia_token(parameter.name.end(), source).expect(
             "A annotated parameter should have a colon following its name when it is valid syntax.",
         );
