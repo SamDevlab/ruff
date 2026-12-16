@@ -92,13 +92,8 @@ impl Files {
         self.frozen.store(true, Ordering::Relaxed);
     }
 
-    /// Whether inputs on newly discovered files are frozen.
-    pub fn is_frozen(&self) -> bool {
-        self.frozen.load(Ordering::Relaxed)
-    }
-
     fn input_durability(&self, default: Durability) -> Durability {
-        if self.is_frozen() {
+        if self.frozen.load(Ordering::Relaxed) {
             Durability::NEVER_CHANGE
         } else {
             default

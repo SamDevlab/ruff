@@ -187,7 +187,7 @@ impl ProjectFilesWalker {
         let cancellation = OnceLock::new();
 
         // An explicit single-file check may finish before it needs any shared stubs.
-        if db.files().is_frozen()
+        if self.incremental_paths.is_none()
             && rayon::current_num_threads() > 1
             && !matches!(root_paths, [path] if db.system().is_file(path))
         {
