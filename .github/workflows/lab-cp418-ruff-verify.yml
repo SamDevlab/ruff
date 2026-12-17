@@ -1,0 +1,20 @@
+name: CP418 Ruff #31708 clean verification on main
+on:
+  push:
+    branches: [lab/cp418-ruff-31708-verify]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - run: rustup component add rustfmt clippy
+      - run: cargo fmt -p ruff_python_formatter -- --check
+      - run: cargo clippy -p ruff_python_formatter --all-targets -- -D warnings
+      - run: cargo test -p ruff_python_formatter
