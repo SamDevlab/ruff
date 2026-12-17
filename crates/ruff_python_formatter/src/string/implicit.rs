@@ -1,4 +1,4 @@
-use itertools::Itertools;
+﻿use itertools::Itertools;
 use ruff_formatter::{FormatContext, format_args, write};
 use ruff_python_ast::str::{Quote, TripleQuotes};
 use ruff_python_ast::str_prefix::{
@@ -23,6 +23,7 @@ use crate::string::normalize::{
     QuoteMetadata, is_fstring_with_quoted_debug_expression,
     is_fstring_with_triple_quoted_literal_expression_containing_quotes,
     is_interpolated_string_with_quoted_format_spec_and_debug,
+    is_nested_fstring_with_quoted_expression,
 };
 use crate::string::{StringLikeExtensions, StringNormalizer, StringQuotes, normalize_string};
 
@@ -196,6 +197,7 @@ impl<'a> FormatImplicitConcatenatedStringFlat<'a> {
                             || is_fstring_with_triple_quoted_literal_expression_containing_quotes(
                                 fstring, context,
                             )
+                            || is_nested_fstring_with_quoted_expression(fstring, context)
                         {
                             if preserve_quotes_requirement
                                 .is_some_and(|quote| quote != part.flags().quote_style())

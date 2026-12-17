@@ -1,4 +1,4 @@
-use std::borrow::Cow;
+﻿use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::iter::FusedIterator;
 
@@ -106,6 +106,14 @@ impl<'a, 'src> StringNormalizer<'a, 'src> {
                         fstring,
                         self.context,
                     ) {
+                        return QuoteStyle::Preserve;
+                    }
+
+                    // A non-triple-quoted f-string directly inside a triple-quoted f-string:
+                    // inner literals will preserve their quotes pre-PEP 701, so switching quotes
+                    // on this middle f-string when its interpolations contain opposite quotes
+                    // creates invalid syntax.
+                    if is_nested_fstring_with_quoted_expression(fstring, self.context) {
                         return QuoteStyle::Preserve;
                     }
                 }
@@ -946,6 +954,35 @@ pub(super) fn is_fstring_with_quoted_debug_expression(
 /// ```python
 /// f"{'''other " '''}'
 /// ```
+/// Returns `true` if `fstring` is nested directly inside a triple-quoted interpolated string
+/// and its interpolations contain the opposite quote character.
+///
+/// Before PEP 701 (Python 3.12), literals inside nested interpolations preserve their existing
+/// quote style, so changing a non-triple-quoted middle f-string's quotes when its interpolation
+/// contains opposite quotes produces invalid syntax:
+///
+/// ```python
+/// f"""{f'{row.get("task_id", "null")}'}"""
+/// ```
+pub(super) fn is_nested_fstring_with_quoted_expression(
+    fstring: &FString,
+    context: &PyFormatContext,
+) -> bool {
+    let InterpolatedStringState::InsideInterpolatedElement(parent_context) =
+        context.interpolated_string_state()
+    else {
+        return false;
+    };
+
+    if !parent_context.flags().is_triple_quoted() || fstring.flags.is_triple_quoted() {
+        return false;
+    }
+
+    fstring.elements.interpolations().any(|expression| {
+        contains_opposite_quote(context.source().slice(expression), fstring.flags.into())
+    })
+}
+
 pub(super) fn is_fstring_with_triple_quoted_literal_expression_containing_quotes(
     fstring: &FString,
     context: &PyFormatContext,
@@ -1150,5 +1187,68 @@ mod tests {
         );
 
         assert_eq!(r"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a", &normalized);
+    }
+
+    #[test]
+    fn preserve_nested_fstring_quotes_inside_triple_quoted_pre_pep701() {
+        use ruff_python_ast::PythonVersion;
+
+        use crate::{PyFormatOptions, QuoteStyle, format_module_source};
+
+        let repro = concat!(
+            "task_label = \"example\"\n",
+            "row = {\"task_id\": \"123\"}\n",
+            "result = f\"\"\"{f'{task_label} ({row.get(\"task_id\", \"null\")})'}\"\"\"\n",
+        );
+        let py311_opts = PyFormatOptions::default().with_target_version(PythonVersion::PY311);
+        let formatted_py311 = format_module_source(repro, py311_opts).unwrap();
+        assert_eq!(formatted_py311.as_code(), repro);
+
+        // With PEP 701 (Python 3.12+), quote normalization inside nested interpolations is valid.
+        let py312_opts = PyFormatOptions::default().with_target_version(PythonVersion::PY312);
+        let formatted_py312 = format_module_source(repro, py312_opts).unwrap();
+        assert!(
+            formatted_py312
+                .as_code()
+                .contains("result = f\"\"\"{f\"{task_label}"),
+            "unexpected py312 output: {}",
+            formatted_py312.as_code()
+        );
+
+        // Symmetric single-quote preference with triple-single-quoted outer f-string:
+        // outer triple quotes normalize to double quotes per PEP 8, while inner f-string keeps double quotes.
+        let single_pref = "result = f'''{f\"{row.get('task_id', 'null')}\"}'''\n";
+        let single_opts = PyFormatOptions::default()
+            .with_target_version(PythonVersion::PY311)
+            .with_quote_style(QuoteStyle::Single);
+        let formatted_single = format_module_source(single_pref, single_opts).unwrap();
+        assert_eq!(
+            formatted_single.as_code(),
+            "result = f\"\"\"{f\"{row.get('task_id', 'null')}\"}\"\"\"\n"
+        );
+
+        // Control: when inner interpolation contains no opposite quotes, normalization still applies.
+        let no_inner_quotes = "result = f\"\"\"{f'{x}'}\"\"\"\n";
+        let formatted_ctrl = format_module_source(
+            no_inner_quotes,
+            PyFormatOptions::default().with_target_version(PythonVersion::PY311),
+        )
+        .unwrap();
+        assert_eq!(
+            formatted_ctrl.as_code(),
+            "result = f\"\"\"{f\"{x}\"}\"\"\"\n"
+        );
+
+        // Implicit concatenation inside triple-quoted outer f-string pre-PEP 701.
+        let implicit_src = "result = f\"\"\"{(f'{d[\"a\"]}' f'{d[\"b\"]}')}\"\"\"\n";
+        let formatted_impl = format_module_source(
+            implicit_src,
+            PyFormatOptions::default().with_target_version(PythonVersion::PY311),
+        )
+        .unwrap();
+        assert_eq!(
+            formatted_impl.as_code(),
+            "result = f\"\"\"{(f'{d[\"a\"]}{d[\"b\"]}')}\"\"\"\n"
+        );
     }
 }
