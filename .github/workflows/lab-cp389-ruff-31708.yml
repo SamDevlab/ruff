@@ -1,0 +1,33 @@
+name: CP389 Ruff #31708 nested f-string quotes CI
+on:
+  push:
+    branches: [lab/cp389-nested-fstring-quotes-31708]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  formatter-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v5
+      - name: Run ruff_python_formatter unit and snapshot tests
+        run: cargo test -p ruff_python_formatter
+      - name: Verify #31708 CLI output parses on Python 3.11
+        run: |
+          cargo build --bin ruff
+          cat <<'EOF' > /tmp/repro_31708.py
+          task_label = "example"
+          row = {"task_id": "123"}
+          result = f"""{f'{task_label} ({row.get("task_id", "null")})'}"""
+          print(result)
+          EOF
+          ./target/debug/ruff format --isolated --target-version py311 /tmp/repro_31708.py
+          uv run --no-project --python 3.11 python /tmp/repro_31708.py
